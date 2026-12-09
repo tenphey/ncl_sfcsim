@@ -13,10 +13,16 @@ import net.gripps.cloud.nfv.sfc.CompositeBandwidthSlot;
 import net.gripps.cloud.nfv.sfc.SFC;
 import net.gripps.cloud.nfv.sfc.VNF;
 
+import net.gripps.clustering.common.aplmodel.DataDependence;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
-import java.util.Arrays;
 
 /**
  * NHEFT: DHEFT + bandwidth-aware concurrent image download.
@@ -39,6 +45,17 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
     public NHEFT_VNFAlgorithm(CloudEnvironment env, SFC sfc) {
         super(env, sfc);
         this.linkSlotMap = new HashMap<String, BandwidthTimeSlot>();
+        // The fair-sharing model does not model the core utilization cap; with cap 100 it can never bind
+        // (two threads per core, one task per thread, task usage at most 80).
+        if (this.constrainedMode == 1 && NFVUtil.core_max_usage < 100) {
+            throw new IllegalStateException("Fair-sharing NHEFT requires core_max_usage=100, got " + NFVUtil.core_max_usage);
+        }
+        if (NFVUtil.nheft_vcpu_eft_tolerance > 0.0d
+                || NFVUtil.nheft_vcpu_open_requires_comp_advantage == 1
+                || NFVUtil.nheft_vcpu_open_requires_drt_advantage == 1
+                || NFVUtil.nheft_vcpu_open_requires_irt_advantage == 1) {
+            throw new IllegalStateException("Fair-sharing NHEFT has no vCPU tolerance or opening gates; set them to 0");
+        }
     }
 
     //Data:2026-04-14
@@ -94,270 +111,541 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
         return Math.max(0.0d, plan.finishTime - plan.startTime);
     }
 
+    // ===== Fair-sharing image transfers (fair-sharing-notes/FAIR_SHARING_DESIGN_ZH_Candy.md) ===============
+    //
+    // A committed task's start and finish never change. Every image download must be complete by its promise
+    // (the start of the task that first needs it, or earlier when a copy depends on it). Active downloads share
+    // every link equally; the scheduler only decides when a download starts: as early as possible such that every
+    // committed download still meets its promise (FairShareEngine). NHEFT chooses, for the current task, the
+    // (CPU, image source) pair that finishes it earliest; only the current task's times are computed.
+
+    /** Printed as [NHEFT-MODEL]; marks outputs of this transfer model. */
+    public static final String MODEL_REVISION = "fair-sharing";
+
+    /** One image delivered once to one VM: a network download or a copy between VMs of one host. */
+    private static final class FsRequest {
+        final String key;
+        final String vmId;
+        final double size;
+        final VM sourceVM;          // null: the image registry
+        final FsRequest source;     // request that delivers the source copy; null: the image registry
+        final int[] path;           // physical links; empty: copy inside one host (no network time)
+        final double peak;          // path peak rate
+        double release;             // the download may start from here (registry 0, else the source's arrival)
+        double start;               // when the download starts (chosen at commit, then fixed)
+        double promise;             // complete by then
+        int flow = -1;              // index in the engine input (downloads only)
+        final List<VNF> subscribers = new ArrayList<VNF>();   // tasks using this image; the first issued it
+
+        FsRequest(String key, String vmId, double size, VM sourceVM, FsRequest source, int[] path, double peak) {
+            this.key = key;
+            this.vmId = vmId;
+            this.size = size;
+            this.sourceVM = sourceVM;
+            this.source = source;
+            this.path = path;
+            this.peak = peak;
+        }
+
+        boolean isCopy() {
+            return this.path.length == 0;
+        }
+    }
+
+    /** A (CPU, image source) pair of the current task. */
+    private static final class FsCandidate {
+        VCPU cpu;
+        double exec;
+        double dataReady;
+        List<double[]> busy;        // committed [start, finish] on the CPU, by start
+        FsRequest newRequest;       // a new download or copy to the task's VM
+        FsRequest joined;           // the VM's existing request for this image
+        String sourceKey = "";      // "" for the registry or no choice, else the source VM id
+        double bound;               // lower bound of the finish time
+        double start;
+        double finish;
+        double imageReady;
+        double downloadStart;
+        boolean evaluated;
+    }
+
     /**
-     * Commit actual reservations after the VNF has been assigned by scheduler.
+     * Download plan of the current task for one (VM, source): the earliest safe start and the image arrival depend
+     * on the committed downloads, the path (source host, VM's host), the size and the release, not on the CPU;
+     * only the cutoff giveUpAt differs between the CPUs of one VM. Cleared for every task.
      */
+    private static final class FsPlan {
+        double start = Double.NaN;                         // safe start found (NaN: none found yet)
+        double imageReady;                                 // image arrival when starting at start
+        double noStartUpTo = Double.NEGATIVE_INFINITY;     // no safe start up to this cutoff
+    }
+
+    private final Map<String, FsPlan> fsPlans = new HashMap<String, FsPlan>();
+    private final List<FsRequest> fsRequests = new ArrayList<FsRequest>();
+    private final List<FsRequest> fsFlows = new ArrayList<FsRequest>();
+    private final Map<String, FsRequest> fsRequestByKey = new HashMap<String, FsRequest>();
+    private final Map<String, Integer> fsLinkIndex = new HashMap<String, Integer>();
+    private final List<Double> fsLinkCapacity = new ArrayList<Double>();
+    /** Committed downloads on the current timeline. */
+    private FairShareEngine.Timeline fsTimeline;
+    /** Start and finish of every task when it was committed; they must never change. */
+    private final Map<Long, double[]> fsCommitted = new HashMap<Long, double[]>();
+
     @Override
     public void scheduleVNF(VNF vnf, HashMap<String, VCPU> map) {
-        if (this.scheduleVirtualBoundary(vnf, map)) return;
-        double ret_finishtime = NFVUtil.MAXValue;
-        double ret_starttime = NFVUtil.MAXValue;
-        double ret_execTime = NFVUtil.MAXValue;
-        double retDRT = NFVUtil.MAXValue;
-        double retIRT = NFVUtil.MAXValue;
-
-        VCPU retCPU = null;
-        double bestUsedFinishTime = NFVUtil.MAXValue;
-        double bestUsedStartTime = NFVUtil.MAXValue;
-        double bestUsedExecTime = NFVUtil.MAXValue;
-        double bestUsedDRT = NFVUtil.MAXValue;
-        double bestUsedIRT = NFVUtil.MAXValue;
-        VCPU bestUsedCPU = null;
-        // A zero tolerance intentionally bypasses the new policy so legacy
-        // properties reproduce the original NHEFT candidate-selection path.
-        boolean preferUsedVCPU = NFVUtil.nheft_vcpu_eft_tolerance > 0.0d;
-        boolean requireCompAdvantage = NFVUtil.nheft_vcpu_open_requires_comp_advantage == 1;
-        boolean requireDRTAdvantage = NFVUtil.nheft_vcpu_open_requires_drt_advantage == 1;
-        boolean requireIRTAdvantage = NFVUtil.nheft_vcpu_open_requires_irt_advantage == 1;
-        boolean anyGateMode =
-                NFVUtil.nheft_vcpu_open_gate_logic == NFVUtil.NHEFT_VCPU_OPEN_GATE_LOGIC_ANY;
-        boolean requireOpenGate = requireCompAdvantage || requireDRTAdvantage || requireIRTAdvantage;
-        boolean trackUsedVCPU = preferUsedVCPU || requireOpenGate;
-        if (NFVUtil.debug_nheft == 1) {
-            this.trace("[NHEFT-START]", "Scheduling " + this.formatVNF(vnf) + ", candidateVCPU=" + map.size());
+        if (this.scheduleVirtualBoundary(vnf, map)) {
+            this.fsCommitted.put(vnf.getIDVector().get(1), new double[]{vnf.getStartTime(), vnf.getFinishTime()});
+            return;
         }
-        Iterator<VCPU> cpuIte = map.values().iterator();
-        while (cpuIte.hasNext()) {
-            VCPU cpu = cpuIte.next();
+        List<FsCandidate> candidates = new ArrayList<FsCandidate>();
+        List<String> prefixes = new ArrayList<String>(map.keySet());
+        Collections.sort(prefixes);
+        for (String prefix : prefixes) {
+            VCPU cpu = map.get(prefix);
             if (cpu.getVMID() == null || this.env.getGlobal_vmMap().get(cpu.getVMID()) == null) {
                 continue;
             }
-            CandidateTiming timing = this.evaluateCandidateTiming(
-                    vnf,
-                    cpu,
-                    requireDRTAdvantage,
-                    requireIRTAdvantage);
-            if (!Double.isFinite(timing.finishTime) || timing.finishTime >= NFVUtil.MAXValue) continue;
-            if (NFVUtil.debug_nheft == 1) {
-                this.trace("[NHEFT-CAND]",
-                        this.formatVNF(vnf)
-                                + " -> " + this.formatVCPU(cpu)
-                                + ", est=" + timing.est
-                                + ", execTime=" + timing.execTime
-                                + ", drt=" + timing.drt
-                                + ", irt=" + timing.irt
-                                + ", finish=" + timing.finishTime);
-            }
-            if (timing.finishTime <= ret_finishtime) {
-                ret_finishtime = timing.finishTime;
-                ret_starttime = timing.est;
-                ret_execTime = timing.execTime;
-                retDRT = timing.drt;
-                retIRT = timing.irt;
-                retCPU = cpu;
-            }
-            if (trackUsedVCPU
-                    && this.assignedVCPUMap.containsKey(cpu.getPrefix())
-                    && timing.finishTime <= bestUsedFinishTime) {
-                bestUsedFinishTime = timing.finishTime;
-                bestUsedStartTime = timing.est;
-                bestUsedExecTime = timing.execTime;
-                bestUsedDRT = timing.drt;
-                bestUsedIRT = timing.irt;
-                bestUsedCPU = cpu;
+            this.fsAddCandidates(vnf, cpu, candidates);
+        }
+        // Exact candidates first; new downloads are simulated in order of their lower bound, and one whose bound
+        // is later than the best finish found so far cannot win.
+        FsCandidate best = null;
+        List<FsCandidate> downloads = new ArrayList<FsCandidate>();
+        for (FsCandidate c : candidates) {
+            if (c.evaluated) {
+                best = this.fsBetter(c, best) ? c : best;
+            } else {
+                downloads.add(c);
             }
         }
-
-        if (retCPU == null) {
-            throw new IllegalStateException("No feasible VM-bound vCPU candidate for VNF "
-                    + vnf.getIDVector().get(1) + "; check image sources, readiness and core capacity.");
-        }
-
-        if (preferUsedVCPU && bestUsedCPU != null) {
-            double allowedFinishTime = ret_finishtime
-                    * (1.0d + NFVUtil.nheft_vcpu_eft_tolerance);
-            if (bestUsedFinishTime <= allowedFinishTime + EPS) {
-                if (NFVUtil.debug_nheft == 1) {
-                    this.trace("[NHEFT-VCPU-REUSE]",
-                            this.formatVNF(vnf)
-                                    + " globalBest=" + this.formatVCPU(retCPU)
-                                    + ", globalBestFinish=" + ret_finishtime
-                                    + ", reused=" + this.formatVCPU(bestUsedCPU)
-                                    + ", reusedFinish=" + bestUsedFinishTime
-                                    + ", tolerance=" + NFVUtil.nheft_vcpu_eft_tolerance);
-                }
-                ret_finishtime = bestUsedFinishTime;
-                ret_starttime = bestUsedStartTime;
-                ret_execTime = bestUsedExecTime;
-                retDRT = bestUsedDRT;
-                retIRT = bestUsedIRT;
-                retCPU = bestUsedCPU;
+        Collections.sort(downloads, new Comparator<FsCandidate>() {
+            public int compare(FsCandidate a, FsCandidate b) {
+                return Double.compare(a.bound, b.bound);
+            }
+        });
+        this.fsPlans.clear();
+        for (FsCandidate c : downloads) {
+            if (best != null && c.bound > best.finish + EPS) {
+                break;
+            }
+            if (this.fsEvaluateDownload(c, best == null ? Double.POSITIVE_INFINITY : best.finish)) {
+                best = this.fsBetter(c, best) ? c : best;
             }
         }
-
-        if (requireOpenGate
-                && bestUsedCPU != null
-                && !this.assignedVCPUMap.containsKey(retCPU.getPrefix())
-                && !this.isNewVCPUOpeningAllowed(
-                ret_finishtime,
-                ret_execTime,
-                retDRT,
-                retIRT,
-                bestUsedFinishTime,
-                bestUsedExecTime,
-                bestUsedDRT,
-                bestUsedIRT,
-                requireCompAdvantage,
-                requireDRTAdvantage,
-                requireIRTAdvantage,
-                anyGateMode)) {
-            // Opening a new vCPU always requires earlier EFT. Optional gates add
-            // local advantages only when their config flags are enabled.
-            if (NFVUtil.debug_nheft == 1) {
-                this.trace("[NHEFT-OPEN-GATE]",
-                        this.formatVNF(vnf)
-                                + " newCandidate=" + this.formatVCPU(retCPU)
-                                + ", newFinish=" + ret_finishtime
-                                + ", newExecTime=" + ret_execTime
-                                + ", newDRT=" + retDRT
-                                + ", newIRT=" + retIRT
-                                + ", reused=" + this.formatVCPU(bestUsedCPU)
-                                + ", reusedFinish=" + bestUsedFinishTime
-                                + ", reusedExecTime=" + bestUsedExecTime
-                                + ", reusedDRT=" + bestUsedDRT
-                                + ", reusedIRT=" + bestUsedIRT
-                                + ", requireComp=" + requireCompAdvantage
-                                + ", requireDRT=" + requireDRTAdvantage
-                                + ", requireIRT=" + requireIRTAdvantage
-                                + ", gateLogic=" + NFVUtil.describeNHEFTGateLogic(
-                                NFVUtil.nheft_vcpu_open_gate_logic));
-            }
-            ret_finishtime = bestUsedFinishTime;
-            ret_starttime = bestUsedStartTime;
-            ret_execTime = bestUsedExecTime;
-            retDRT = bestUsedDRT;
-            retIRT = bestUsedIRT;
-            retCPU = bestUsedCPU;
+        if (best == null) {
+            throw new IllegalStateException("No feasible VM-bound vCPU candidate for VNF " + vnf.getIDVector().get(1));
         }
-
         if (NFVUtil.debug_nheft == 1) {
-            this.trace("[NHEFT-SELECT]",
-                    this.formatVNF(vnf)
-                            + " -> " + this.formatVCPU(retCPU)
-                            + ", start=" + ret_starttime
-                            + ", finish=" + ret_finishtime);
+            this.trace("[NHEFT-SELECT]", this.formatVNF(vnf) + " -> " + this.formatVCPU(best.cpu)
+                    + ", source=" + (best.sourceKey.isEmpty() ? "registry/none" : best.sourceKey)
+                    + ", start=" + best.start + ", finish=" + best.finish + ", imageReady=" + best.imageReady);
         }
+        this.fsCommit(vnf, best);
+    }
 
-        DownloadPlan plan = this.findBestPlan(vnf, retCPU, true);
+    private static boolean fsNeedsImage(VNF vnf) {
+        return NFVUtil.cloud_container_dl_mode == 1 && vnf.getImageSize() > 0L;
+    }
+
+    /** Adds every (CPU, image source) pair of vnf on cpu; pairs without a new network download are exact. */
+    private void fsAddCandidates(VNF vnf, VCPU cpu, List<FsCandidate> list) {
+        double exec = this.calcExecTime(vnf.getWorkLoad(), cpu);
+        double dataReady = this.calcDeadLine(vnf, cpu).get("arrival_time");
+        List<double[]> busy = this.fsBusy(cpu);
+        if (!fsNeedsImage(vnf)) {
+            list.add(this.fsExact(cpu, exec, dataReady, busy, null, null, "", 0.0d));
+            return;
+        }
+        VM vm = this.findVM(cpu);
+        String key = vm.getVMID() + NFVUtil.DELIMITER + vnf.getType();
+        FsRequest existing = this.fsRequestByKey.get(key);
+        if (existing != null) {
+            // One request per (VM, image): the task waits for the existing request's promise.
+            list.add(this.fsExact(cpu, exec, dataReady, busy, null, existing, "", existing.promise));
+            return;
+        }
+        ComputeHost dst = this.getHostByVCPU(cpu);
+        ComputeHost registry = ((NFVEnvironment) this.env).getDockerRepository();
+        list.add(this.fsDownload(cpu, exec, dataReady, busy,
+                this.fsNewRequest(key, vm, vnf, null, null, registry, dst, 0.0d), ""));
+        List<FsRequest> peers = new ArrayList<FsRequest>();
+        String suffix = NFVUtil.DELIMITER + vnf.getType();
+        for (FsRequest q : this.fsRequests) {
+            if (q.key.equals(q.vmId + suffix) && !q.vmId.equals(vm.getVMID())) {
+                peers.add(q);
+            }
+        }
+        Collections.sort(peers, new Comparator<FsRequest>() {
+            public int compare(FsRequest a, FsRequest b) {
+                return a.vmId.compareTo(b.vmId);
+            }
+        });
+        for (FsRequest q : peers) {
+            VM srcVM = this.env.getGlobal_vmMap().get(q.vmId);
+            ComputeHost src = this.getHostByPrefix(srcVM.getHostID());
+            if (src == null) {
+                continue;
+            }
+            // Variant B: the copy relies on the source's current arrival, which becomes the source's promise.
+            double arrival = this.fsArrival(q);
+            FsRequest copy = this.fsNewRequest(key, vm, vnf, srcVM, q, src, dst, arrival);
+            if (copy.isCopy()) {
+                list.add(this.fsExact(cpu, exec, dataReady, busy, copy, null, q.vmId, arrival));
+            } else {
+                list.add(this.fsDownload(cpu, exec, dataReady, busy, copy, q.vmId));
+            }
+        }
+    }
+
+    /** A pair whose image readiness is already known: no download, the VM's request, or a copy inside a host. */
+    private FsCandidate fsExact(VCPU cpu, double exec, double dataReady, List<double[]> busy,
+                                FsRequest copy, FsRequest joined, String sourceKey, double imageReady) {
+        FsCandidate c = new FsCandidate();
+        c.cpu = cpu;
+        c.exec = exec;
+        c.dataReady = dataReady;
+        c.busy = busy;
+        c.newRequest = copy;
+        c.joined = joined;
+        c.sourceKey = sourceKey;
+        c.imageReady = imageReady;
+        c.start = this.fsEarliestFit(busy, Math.max(dataReady, imageReady), exec);
+        c.finish = c.start + exec;
+        c.bound = c.finish;
+        c.evaluated = true;
+        return c;
+    }
+
+    /** A pair with a new network download; evaluated later with the engine. */
+    private FsCandidate fsDownload(VCPU cpu, double exec, double dataReady, List<double[]> busy,
+                                   FsRequest q, String sourceKey) {
+        FsCandidate c = new FsCandidate();
+        c.cpu = cpu;
+        c.exec = exec;
+        c.dataReady = dataReady;
+        c.busy = busy;
+        c.newRequest = q;
+        c.sourceKey = sourceKey;
+        c.bound = this.fsEarliestFit(busy, Math.max(dataReady, q.release + q.size / q.peak), exec) + exec;
+        return c;
+    }
+
+    private FsRequest fsNewRequest(String key, VM vm, VNF vnf, VM sourceVM, FsRequest source,
+                                   ComputeHost src, ComputeHost dst, double release) {
+        int[] path = this.fsPath(src, dst);
+        double peak = Double.POSITIVE_INFINITY;
+        for (int l : path) {
+            peak = Math.min(peak, this.fsLinkCapacity.get(l));
+        }
+        FsRequest q = new FsRequest(key, vm.getVMID(), (double) vnf.getImageSize(), sourceVM, source, path, peak);
+        q.release = release;
+        return q;
+    }
+
+    /**
+     * Physical links of a transfer: NICs (full duplex) and, across data centers, both external links. The image
+     * registry sends through its own NIC (repository_bw); within one host a copy needs no link.
+     */
+    private int[] fsPath(ComputeHost src, ComputeHost dst) {
+        boolean sameDC = src.getDcID().longValue() == dst.getDcID().longValue();
+        if (sameDC && src.getMachineID() == dst.getMachineID()) {
+            return new int[0];
+        }
+        List<Integer> links = new ArrayList<Integer>();
+        links.add(this.fsLink("NicOut^" + src.getPrefix(), src.getBw()));
+        if (!sameDC) {
+            links.add(this.fsLink("DCExtOut^" + src.getDcID(), this.env.getDcMap().get(src.getDcID()).getBw()));
+            links.add(this.fsLink("DCExtIn^" + dst.getDcID(), this.env.getDcMap().get(dst.getDcID()).getBw()));
+        }
+        links.add(this.fsLink("NicIn^" + dst.getPrefix(), dst.getBw()));
+        int[] path = new int[links.size()];
+        for (int k = 0; k < path.length; k++) {
+            path[k] = links.get(k);
+        }
+        return path;
+    }
+
+    private int fsLink(String name, long capacity) {
+        Integer index = this.fsLinkIndex.get(name);
+        if (index == null) {
+            if (capacity <= 0L) {
+                throw new IllegalStateException("Link " + name + " has no capacity");
+            }
+            index = this.fsLinkCapacity.size();
+            this.fsLinkIndex.put(name, index);
+            this.fsLinkCapacity.add((double) capacity);
+        }
+        return index;
+    }
+
+    /** Committed [start, finish] intervals of the CPU's tasks, by start time. */
+    private List<double[]> fsBusy(VCPU cpu) {
+        List<double[]> busy = new ArrayList<double[]>();
+        for (VNF f : cpu.getVnfQueue()) {
+            busy.add(new double[]{f.getStartTime(), f.getFinishTime()});
+        }
+        Collections.sort(busy, new Comparator<double[]>() {
+            public int compare(double[] a, double[] b) {
+                return Double.compare(a[0], b[0]);
+            }
+        });
+        return busy;
+    }
+
+    /** Earliest start >= ready at which the task fits on the CPU without moving a committed task (HEFT insertion). */
+    private double fsEarliestFit(List<double[]> busy, double ready, double exec) {
+        double previousFinish = 0.0d;
+        for (double[] b : busy) {
+            double s = Math.max(ready, previousFinish);
+            if (s + exec <= b[0]) {
+                return s;
+            }
+            previousFinish = Math.max(previousFinish, b[1]);
+        }
+        return Math.max(ready, previousFinish);
+    }
+
+    /** Current arrival of a request's image on its VM. */
+    private double fsArrival(FsRequest q) {
+        return q.isCopy() ? this.fsArrival(q.source) : this.fsTimeline.finish[q.flow];
+    }
+
+    /** First moment the image of a request moves (a copy: when its source copy is complete). */
+    private double fsStartOf(FsRequest q) {
+        return q.isCopy() ? this.fsArrival(q.source) : q.start;
+    }
+
+    /** The download that actually carries a request's image over the network. */
+    private static FsRequest fsRoot(FsRequest q) {
+        return q.isCopy() ? fsRoot(q.source) : q;
+    }
+
+    /** Lowers a request's promise, and those of the copies it relies on, to time t. */
+    private static void fsTighten(FsRequest q, double t) {
+        q.promise = Math.min(q.promise, t);
+        if (q.isCopy()) {
+            fsTighten(q.source, t);
+        }
+    }
+
+    /**
+     * Earliest start of a task with a new download q. The download starts at the earliest time at which every
+     * committed download still meets its promise under equal sharing; the task starts when the image and the
+     * data have arrived and the CPU has room. Returns false if the task cannot finish by bestFinish.
+     */
+    private boolean fsEvaluateDownload(FsCandidate c, double bestFinish) {
+        FsRequest q = c.newRequest;
+        // a download starting later than this cannot finish the task by bestFinish even at the path peak rate
+        double giveUpAt = bestFinish + EPS - c.exec - q.size / q.peak;
+        // Another CPU of the same VM may already have searched this (VM, source). The search scans start times
+        // upward and gives up at the first one beyond giveUpAt, so a found start beyond this CPU's cutoff, or a
+        // failure up to a cutoff at least as late, gives the same answer as searching again.
+        String planKey = q.vmId + NFVUtil.DELIMITER + c.sourceKey;
+        FsPlan plan = this.fsPlans.get(planKey);
         if (plan == null) {
-            throw new IllegalStateException("No feasible image plan for VNF "
-                    + vnf.getIDVector().get(1) + " on " + retCPU.getPrefix());
-        }
-        vnf.setDlStartTime(plan.startTime);
-        vnf.setDlFinishTime(plan.finishTime);
-        boolean hasDownload = plan.finishTime > plan.startTime + EPS;
-        this.recordImageDownloadSource(vnf, hasDownload, plan.fromRepo, plan.sourceVM);
-        if (NFVUtil.debug_nheft == 1) {
-            System.out.println("[NHEFT-COMMIT] VNF=" + vnf.getIDVector().get(1)
-                    + " target=" + retCPU.getPrefix()
-                    + " dlStart=" + plan.startTime
-                    + " dlFinish=" + plan.finishTime
-                    + " fromRepo=" + plan.fromRepo
-                    + " dynamic=" + (plan.dynamicResult != null)
-                    + " sourceVM=" + (plan.sourceVM == null ? "null" : plan.sourceVM.getVMID()));
-        }
-        if (plan.finishTime > plan.startTime) {
-            this.recordImageDownload(plan.fromRepo, plan.startTime, plan.finishTime);
-            if (plan.fromRepo) {
-                retCPU.addDLQueue(vnf);
-            } else if (plan.sourceVM != null) {
-                plan.sourceVM.addDLQueue(vnf);
-            }
-        }
-
-        vnf.setStartTime(ret_starttime);
-        vnf.setFinishTime(ret_finishtime);
-        vnf.setEST(ret_starttime);
-        vnf.setvCPUID(retCPU.getPrefix());
-
-        this.addVNFQueue(retCPU, vnf);
-        this.markImageTypeForVM(vnf, retCPU);
-
-        double ct = this.calcCT(retCPU);
-        retCPU.setFinishTimeAtClusteringPhase(ct);
-
-        this.assignedVCPUMap.put(retCPU.getPrefix(), retCPU);
-        Long DCID = NFVUtil.getIns().getDCID(retCPU.getPrefix());
-        Cloud cloud = this.env.getDcMap().get(DCID);
-        Long HostID = NFVUtil.getIns().getHostID(retCPU.getPrefix());
-        ComputeHost host = cloud.getComputeHostMap().get(HostID);
-        this.hostSet.put(DCID + NFVUtil.DELIMITER + HostID, host);
-
-        this.unScheduledVNFSet.remove(vnf.getIDVector().get(1));
-        this.updateFreeList(vnf);
-    }
-
-    private CandidateTiming evaluateCandidateTiming(VNF vnf,
-                                                    VCPU cpu,
-                                                    boolean needsDRT,
-                                                    boolean needsIRT) {
-        CandidateTiming timing = new CandidateTiming();
-        timing.est = this.calcEST(vnf, cpu);
-        timing.execTime = this.calcExecTime(vnf.getWorkLoad(), cpu);
-        timing.finishTime = timing.est + timing.execTime;
-        timing.drt = needsDRT
-                ? this.getFiniteValue(this.calcDeadLine(vnf, cpu), "arrival_time")
-                : NFVUtil.MAXValue;
-        timing.irt = needsIRT
-                ? this.getFiniteValue(this.getDLInfo(vnf, cpu), "finish")
-                : NFVUtil.MAXValue;
-        return timing;
-    }
-
-    private boolean isNewVCPUOpeningAllowed(double newFinishTime,
-                                            double newExecTime,
-                                            double newDRT,
-                                            double newIRT,
-                                            double usedFinishTime,
-                                            double usedExecTime,
-                                            double usedDRT,
-                                            double usedIRT,
-                                            boolean requireCompAdvantage,
-                                            boolean requireDRTAdvantage,
-                                            boolean requireIRTAdvantage,
-                                            boolean anyGateMode) {
-        if (newFinishTime + EPS >= usedFinishTime) {
+            plan = new FsPlan();
+            this.fsPlans.put(planKey, plan);
+        } else if (!Double.isNaN(plan.start)) {
+            return plan.start <= giveUpAt && this.fsPlace(c, plan.start, plan.imageReady);
+        } else if (giveUpAt <= plan.noStartUpTo) {
             return false;
         }
-
-        boolean hasExtraGate =
-                requireCompAdvantage || requireDRTAdvantage || requireIRTAdvantage;
-        if (!hasExtraGate) {
-            return true;
+        FsRequest sourceRoot = q.source == null ? null : fsRoot(q.source);
+        FairShareEngine.Flows flows = this.fsFlowsInput(q, q.release, sourceRoot, q.release);
+        int x = this.fsFlows.size();
+        FairShareEngine.Timeline[] verified = new FairShareEngine.Timeline[1];
+        double start = FairShareEngine.earliestSafeStart(flows, x, q.release, giveUpAt, this.fsTimeline, verified);
+        if (Double.isInfinite(start)) {
+            plan.noStartUpTo = Math.max(plan.noStartUpTo, giveUpAt);
+            return false;
         }
-
-        boolean compSatisfied = !requireCompAdvantage || newExecTime + EPS < usedExecTime;
-        boolean drtSatisfied = !requireDRTAdvantage || newDRT + EPS < usedDRT;
-        boolean irtSatisfied = !requireIRTAdvantage || newIRT + EPS < usedIRT;
-
-        if (anyGateMode) {
-            return (requireCompAdvantage && compSatisfied)
-                    || (requireDRTAdvantage && drtSatisfied)
-                    || (requireIRTAdvantage && irtSatisfied);
+        flows.start[x] = start;
+        FairShareEngine.Timeline t = verified[0];
+        int late;
+        if (t != null) {
+            // the search already ran exactly this schedule; repeat only its check, on the original promises
+            late = FairShareEngine.lateIndex(flows, t, FairShareEngine.CHECK_TOL);
+        } else {
+            t = FairShareEngine.runFrom(flows, false, false, this.fsTimeline, start, FairShareEngine.CHECK_TOL);
+            late = t.late;
         }
-
-        return compSatisfied && drtSatisfied && irtSatisfied;
+        if (late != FairShareEngine.NONE) {
+            throw new IllegalStateException("Safe start breaks the promise of download " + late);
+        }
+        plan.start = start;
+        plan.imageReady = t.finish[x];
+        return this.fsPlace(c, start, t.finish[x]);
     }
 
-    private double getFiniteValue(HashMap<String, Double> valueMap, String key) {
-        if (valueMap == null) {
-            return NFVUtil.MAXValue;
+    /** Times of a download candidate whose download starts at start and delivers the image at imageReady. */
+    private boolean fsPlace(FsCandidate c, double start, double imageReady) {
+        c.downloadStart = start;
+        c.imageReady = imageReady;
+        c.start = this.fsEarliestFit(c.busy, Math.max(c.dataReady, c.imageReady), c.exec);
+        c.finish = c.start + c.exec;
+        c.evaluated = true;
+        return true;
+    }
+
+    /**
+     * Engine input of the committed downloads, plus extra (if not null) starting at extraStart with no promise of
+     * its own (it is checked by the caller), and with root's promise lowered to rootPromise (if root is not null).
+     */
+    private FairShareEngine.Flows fsFlowsInput(FsRequest extra, double extraStart, FsRequest root, double rootPromise) {
+        int base = this.fsFlows.size();
+        int n = base + (extra == null ? 0 : 1);
+        FairShareEngine.Flows f = new FairShareEngine.Flows();
+        f.capacity = new double[this.fsLinkCapacity.size()];
+        for (int l = 0; l < f.capacity.length; l++) {
+            f.capacity[l] = this.fsLinkCapacity.get(l);
         }
-        Double value = valueMap.get(key);
-        if (value == null || Double.isNaN(value.doubleValue()) || Double.isInfinite(value.doubleValue())) {
-            return NFVUtil.MAXValue;
+        f.size = new double[n];
+        f.path = new int[n][];
+        f.start = new double[n];
+        f.promise = new double[n];
+        for (int i = 0; i < base; i++) {
+            FsRequest q = this.fsFlows.get(i);
+            f.size[i] = q.size;
+            f.path[i] = q.path;
+            f.start[i] = q.start;
+            f.promise[i] = q == root ? Math.min(q.promise, rootPromise) : q.promise;
         }
-        return value.doubleValue();
+        if (extra != null) {
+            f.size[base] = extra.size;
+            f.path[base] = extra.path;
+            f.start[base] = extraStart;
+            f.promise[base] = Double.POSITIVE_INFINITY;
+        }
+        return f;
+    }
+
+    /** Earlier finish first; ties by image arrival, CPU and source (registry first, then VM id). */
+    private boolean fsBetter(FsCandidate a, FsCandidate b) {
+        if (b == null) {
+            return true;
+        }
+        if (Math.abs(a.finish - b.finish) > EPS) {
+            return a.finish < b.finish;
+        }
+        if (Math.abs(a.imageReady - b.imageReady) > EPS) {
+            return a.imageReady < b.imageReady;
+        }
+        int cpu = a.cpu.getPrefix().compareTo(b.cpu.getPrefix());
+        if (cpu != 0) {
+            return cpu < 0;
+        }
+        return a.sourceKey.compareTo(b.sourceKey) < 0;
+    }
+
+    /** Commits the chosen pair: the task's times are fixed; downloads are re-run and their times written back. */
+    private void fsCommit(VNF vnf, FsCandidate c) {
+        VCPU cpu = c.cpu;
+        FsRequest q = c.newRequest;
+        if (q != null) {
+            if (q.isCopy()) {
+                // A copy inside a host is ready when its source is; the source must arrive before the task starts.
+                fsTighten(q.source, c.start);
+            } else if (q.source != null) {
+                fsTighten(q.source, q.release);
+            }
+            if (!q.isCopy()) {
+                q.start = c.downloadStart;
+            }
+            q.promise = c.start;
+            if (!q.isCopy()) {
+                q.flow = this.fsFlows.size();
+                this.fsFlows.add(q);
+            }
+            this.fsRequests.add(q);
+            this.fsRequestByKey.put(q.key, q);
+            q.subscribers.add(vnf);
+        } else if (c.joined != null) {
+            c.joined.subscribers.add(vnf);
+        }
+        vnf.setStartTime(c.start);
+        vnf.setFinishTime(c.finish);
+        vnf.setEST(c.start);
+        vnf.setvCPUID(cpu.getPrefix());
+        vnf.setDlStartTime(0.0d);
+        vnf.setDlFinishTime(0.0d);
+        this.addVNFQueue(cpu, vnf);
+        cpu.setFinishTimeAtClusteringPhase(this.calcCT(cpu));
+        this.assignedVCPUMap.put(cpu.getPrefix(), cpu);
+        Long dcID = NFVUtil.getIns().getDCID(cpu.getPrefix());
+        Long hostID = NFVUtil.getIns().getHostID(cpu.getPrefix());
+        ComputeHost host = this.env.getDcMap().get(dcID).getComputeHostMap().get(hostID);
+        this.hostSet.put(dcID + NFVUtil.DELIMITER + hostID, host);
+        this.unScheduledVNFSet.remove(vnf.getIDVector().get(1));
+        this.updateFreeList(vnf);
+        this.fsCommitted.put(vnf.getIDVector().get(1), new double[]{c.start, c.finish});
+
+        this.fsTimeline = FairShareEngine.run(this.fsFlowsInput(null, 0.0d, null, 0.0d), true, FairShareEngine.CHECK_TOL);
+        if (this.fsTimeline.late != FairShareEngine.NONE) {
+            throw new IllegalStateException("Image download " + this.fsTimeline.late + " misses its promise");
+        }
+        for (FsRequest r : this.fsRequests) {
+            double start = this.fsStartOf(r);
+            double arrival = this.fsArrival(r);
+            for (int k = 0; k < r.subscribers.size(); k++) {
+                // The task that issued the request carries its transfer. Later tasks on the VM reuse the image:
+                // their download window is empty, at the image's arrival.
+                VNF s = r.subscribers.get(k);
+                s.setDlStartTime(k == 0 ? start : arrival);
+                s.setDlFinishTime(arrival);
+            }
+        }
+        if (q != null && !q.isCopy()) {
+            boolean fromRepo = q.sourceVM == null;
+            this.recordImageDownload(fromRepo, this.fsStartOf(q), this.fsArrival(q));
+            this.recordImageDownloadSource(vnf, true, fromRepo, q.sourceVM);
+        } else {
+            this.recordImageDownloadSource(vnf, false, false, null);
+        }
+    }
+
+    /**
+     * Checks the committed downloads: every physical link stays within capacity, every download delivers its
+     * whole image and meets its promise, and no task's start or finish changed after it was committed.
+     */
+    private void fsValidateTimeline() {
+        FairShareEngine.Flows flows = this.fsFlowsInput(null, 0.0d, null, 0.0d);
+        FairShareEngine.Timeline t = FairShareEngine.run(flows, true, FairShareEngine.CHECK_TOL);
+        if (t.late != FairShareEngine.NONE) {
+            throw new IllegalStateException("Image download " + t.late + " misses its promise");
+        }
+        int records = t.rateTimes.size();
+        double[] bytes = new double[flows.size.length];
+        for (int k = 0; k + 1 < records; k++) {
+            double[] use = new double[flows.capacity.length];
+            int[] ids = t.rateFlows.get(k);
+            double[] values = t.rateValues.get(k);
+            double span = t.rateTimes.get(k + 1) - t.rateTimes.get(k);
+            for (int j = 0; j < ids.length; j++) {
+                for (int l : flows.path[ids[j]]) {
+                    use[l] += values[j];
+                }
+                bytes[ids[j]] += values[j] * span;
+            }
+            for (int l = 0; l < use.length; l++) {
+                if (use[l] > flows.capacity[l] * (1.0d + 1.0e-9d) + 1.0e-6d) {
+                    throw new IllegalStateException("Link capacity exceeded at t=" + t.rateTimes.get(k));
+                }
+            }
+        }
+        for (int i = 0; i < bytes.length; i++) {
+            if (Math.abs(bytes[i] - flows.size[i]) > Math.max(1.0e-6d, flows.size[i] * 1.0e-6d)) {
+                throw new IllegalStateException("Download " + i + " delivered " + bytes[i] + " of " + flows.size[i] + " MB");
+            }
+        }
+        for (Map.Entry<Long, double[]> e : this.fsCommitted.entrySet()) {
+            VNF v = this.sfc.findVNFByLastID(e.getKey());
+            if (v.getStartTime() != e.getValue()[0] || v.getFinishTime() != e.getValue()[1]) {
+                throw new IllegalStateException("Task " + e.getKey() + " moved after it was committed");
+            }
+        }
+        if (this.fsCommitted.size() != this.sfc.getVnfMap().size()) {
+            throw new IllegalStateException("Not every task was committed");
+        }
     }
 
     private DownloadPlan findBestPlan(VNF vnf, VCPU targetVCPU, boolean commit) {
@@ -979,7 +1267,7 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
     @Override
     public void validateSchedule() {
         super.validateSchedule();
-        for (BandwidthTimeSlot slot : linkSlotMap.values()) slot.validateOccupancy();
+        this.fsValidateTimeline();
     }
 
     private void commitStaticReservation(String taskId,

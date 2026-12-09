@@ -602,6 +602,7 @@ public class NFVSchedulingTest {
         algorithm.validateSchedule();
 
         String label = modeConfig.label;
+        System.out.println("[" + label + "-MODEL] " + NHEFT_VNFAlgorithm.MODEL_REVISION);
         System.out.println("[" + label + "-VALIDATION] PASS");
         System.out.println("[" + label + "]----------");
         System.out.println("[" + label + "]makespan:" + algorithm.getMakeSpan());
