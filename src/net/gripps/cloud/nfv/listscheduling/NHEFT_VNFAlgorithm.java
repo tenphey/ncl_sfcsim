@@ -190,6 +190,8 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
     private FairShareEngine.Timeline fsTimeline;
     /** Start and finish of every task when it was committed; they must never change. */
     private final Map<Long, double[]> fsCommitted = new HashMap<Long, double[]>();
+    /** Transfer-level records for the slack study (NFVUtil.nheft_slack_log > 0); output only, never read back. */
+    private final NheftSlackLog fsLog = NFVUtil.nheft_slack_log > 0 ? new NheftSlackLog(NFVUtil.nheft_slack_log) : null;
 
     @Override
     public void scheduleVNF(VNF vnf, HashMap<String, VCPU> map) {
@@ -224,6 +226,9 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
             }
         });
         this.fsPlans.clear();
+        if (this.fsLog != null) {
+            this.fsLog.beginTask(downloads.size());
+        }
         for (FsCandidate c : downloads) {
             if (best != null && c.bound > best.finish + EPS) {
                 break;
@@ -434,6 +439,9 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
      * data have arrived and the CPU has room. Returns false if the task cannot finish by bestFinish.
      */
     private boolean fsEvaluateDownload(FsCandidate c, double bestFinish) {
+        if (this.fsLog != null) {
+            this.fsLog.evaluated();
+        }
         FsRequest q = c.newRequest;
         // a download starting later than this cannot finish the task by bestFinish even at the path peak rate
         double giveUpAt = bestFinish + EPS - c.exec - q.size / q.peak;
@@ -446,8 +454,14 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
             plan = new FsPlan();
             this.fsPlans.put(planKey, plan);
         } else if (!Double.isNaN(plan.start)) {
+            if (this.fsLog != null) {
+                this.fsLog.cacheHit();
+            }
             return plan.start <= giveUpAt && this.fsPlace(c, plan.start, plan.imageReady);
         } else if (giveUpAt <= plan.noStartUpTo) {
+            if (this.fsLog != null) {
+                this.fsLog.cacheHit();
+            }
             return false;
         }
         FsRequest sourceRoot = q.source == null ? null : fsRoot(q.source);
@@ -455,6 +469,9 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
         int x = this.fsFlows.size();
         FairShareEngine.Timeline[] verified = new FairShareEngine.Timeline[1];
         double start = FairShareEngine.earliestSafeStart(flows, x, q.release, giveUpAt, this.fsTimeline, verified);
+        if (this.fsLog != null) {
+            this.fsLog.searched(!Double.isInfinite(start), start > q.release + NheftSlackLog.TIME_TOL);
+        }
         if (Double.isInfinite(start)) {
             plan.noStartUpTo = Math.max(plan.noStartUpTo, giveUpAt);
             return false;
@@ -539,6 +556,8 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
 
     /** Commits the chosen pair: the task's times are fixed; downloads are re-run and their times written back. */
     private void fsCommit(VNF vnf, FsCandidate c) {
+        // slack study: the download state before this commit changes any promise (null when the log is off)
+        NheftSlackLog.Snapshot logBefore = this.fsLog == null ? null : this.fsLogSnapshot();
         VCPU cpu = c.cpu;
         FsRequest q = c.newRequest;
         if (q != null) {
@@ -601,6 +620,87 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
         } else {
             this.recordImageDownloadSource(vnf, false, false, null);
         }
+        if (this.fsLog != null) {
+            this.fsLogCommit(vnf, c, logBefore);
+        }
+    }
+
+    // ----- Slack study (NFVUtil.nheft_slack_log > 0): output only; nothing below is read by the scheduler -----
+
+    /** Copies of the promises and the current timeline, taken before a commit changes anything. */
+    private NheftSlackLog.Snapshot fsLogSnapshot() {
+        NheftSlackLog.Snapshot s = new NheftSlackLog.Snapshot();
+        s.timeline = this.fsTimeline;
+        s.flowPromise = new double[this.fsFlows.size()];
+        for (int i = 0; i < s.flowPromise.length; i++) {
+            s.flowPromise[i] = this.fsFlows.get(i).promise;
+        }
+        s.requestPromise = new double[this.fsRequests.size()];
+        for (int i = 0; i < s.requestPromise.length; i++) {
+            s.requestPromise[i] = this.fsRequests.get(i).promise;
+        }
+        return s;
+    }
+
+    /** Hands the committed decision of vnf, and the state after the commit, to the slack log. */
+    private void fsLogCommit(VNF vnf, FsCandidate c, NheftSlackLog.Snapshot before) {
+        NheftSlackLog.Event e = new NheftSlackLog.Event();
+        FsRequest q = c.newRequest;
+        e.task = vnf.getIDVector().get(1);
+        e.cpu = c.cpu.getPrefix();
+        e.vm = String.valueOf(c.cpu.getVMID());
+        e.dataReady = c.dataReady;
+        e.taskStart = c.start;
+        e.exec = c.exec;
+        e.taskFinish = c.finish;
+        e.busy = c.busy;
+        if (q != null) {
+            e.source = q.sourceVM == null ? "registry" : q.sourceVM.getVMID();
+            e.promise = q.promise;
+            if (q.isCopy()) {
+                e.kind = "copy";
+                e.root = fsRoot(q).flow;
+                e.tighten = "copy";
+            } else {
+                e.kind = "download";
+                e.flow = q.flow;
+                e.root = q.flow;
+                e.size = q.size;
+                e.path = q.path;
+                e.peak = q.peak;
+                e.release = q.release;
+                e.start = q.start;
+                e.candidateArrival = c.imageReady;
+                e.tighten = q.source != null ? "forward" : "-";
+            }
+        } else if (c.joined != null) {
+            e.kind = "join";
+            e.root = fsRoot(c.joined).flow;
+            e.joinPromise = c.joined.promise;
+            e.joinArrival = this.fsArrival(c.joined);
+        } else {
+            e.kind = "none";
+        }
+        int n = this.fsRequests.size();
+        double[] promise = new double[n];
+        int[] root = new int[n];
+        boolean[] copy = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            FsRequest r = this.fsRequests.get(i);
+            promise[i] = r.promise;
+            root[i] = fsRoot(r).flow;
+            copy[i] = r.isCopy();
+        }
+        this.fsLog.commit(e, before, this.fsFlowsInput(null, 0.0d, null, 0.0d), this.fsTimeline, promise, root, copy);
+    }
+
+    /** Names of the physical links by engine index. */
+    private String[] fsLinkNames() {
+        String[] names = new String[this.fsLinkCapacity.size()];
+        for (Map.Entry<String, Integer> entry : this.fsLinkIndex.entrySet()) {
+            names[entry.getValue()] = entry.getKey();
+        }
+        return names;
     }
 
     /**
@@ -1268,6 +1368,9 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
     public void validateSchedule() {
         super.validateSchedule();
         this.fsValidateTimeline();
+        if (this.fsLog != null) {
+            this.fsLog.finish(this.fsFlowsInput(null, 0.0d, null, 0.0d), this.fsTimeline, this.fsLinkNames());
+        }
     }
 
     private void commitStaticReservation(String taskId,

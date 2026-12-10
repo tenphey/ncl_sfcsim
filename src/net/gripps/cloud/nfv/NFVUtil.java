@@ -86,6 +86,14 @@ public class NFVUtil extends CloudUtil {
     public static int debug_nheft = 0;
 
     /**
+     * Transfer-level records of NHEFT and DHEFT for the slack study (experiments 31s-34s; prepared by Candy,
+     * 2026-12-09). Output only: no scheduling decision reads it.
+     * 0: off (default; main runs and the timing runs); 1: per-transfer events and a per-workflow summary;
+     * 2: as 1, plus what an offline replay of NHEFT's download timeline needs (witness workflows).
+     */
+    public static int nheft_slack_log = 0;
+
+    /**
      * Number of VM-bound vCPUs offered to every scheduler (resource budget).
      * 0 keeps the whole platform available, i.e. the original behavior.
      */
@@ -257,6 +265,22 @@ public class NFVUtil extends CloudUtil {
                 }
             }catch(Exception _e){
                 // ignore
+            }
+
+            // Optional transfer-level records (output only). Reset on every
+            // initialization so a missing property never inherits an earlier value.
+            NFVUtil.nheft_slack_log = 0;
+            String slackLogStr = prop.getProperty("nheft_slack_log");
+            if (slackLogStr != null && slackLogStr.trim().length() > 0) {
+                try {
+                    int level = Integer.valueOf(slackLogStr.trim()).intValue();
+                    if (level < 0 || level > 2) {
+                        throw new NumberFormatException("not 0, 1 or 2");
+                    }
+                    NFVUtil.nheft_slack_log = level;
+                } catch (NumberFormatException e) {
+                    System.err.println("Invalid nheft_slack_log='" + slackLogStr + "'; using 0 (off)");
+                }
             }
 
             // Optional resource budget. Reset on every initialization so a

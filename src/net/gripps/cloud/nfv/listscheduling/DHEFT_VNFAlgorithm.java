@@ -39,7 +39,17 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
         // Inter-DC transfers only: the DC path and the fixed rate reserved on it.
         private BandwidthTimeSlot dcPath;
         private long dcRate;
+        // Slack study (NFVUtil.nheft_slack_log > 0), output only: when the source holds the image, and the
+        // earliest time after that at which both host queues are free; startTime may be later still (DC window).
+        private double sourceReady = Double.NaN;
+        private double queueReady = Double.NaN;
     }
+
+    // Slack study (NFVUtil.nheft_slack_log > 0): counts of DHEFT's own network downloads, output only.
+    private long slackLogDownloads;
+    private long slackLogWithSlack;
+    private long slackLogWaitedQueue;
+    private long slackLogWaitedWindow;
 
     /** DC-pair and DC external-link records of DHEFT's own inter-DC transfers. */
     private final Map<String, BandwidthTimeSlot> dcSlots = new HashMap<String, BandwidthTimeSlot>();
@@ -187,6 +197,7 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
                 duration = 0.0d;
             } else {
                 start = Math.max(readyTime, Math.max(this.getHostQueueTail(srcHost), this.getHostQueueTail(dstHost)));
+                double queueReady = start;
                 long dataSize = vnf.getImageSize();
                 long bw = Math.min(srcHost.getBw(), dstHost.getBw());
                 if (bw <= 0) {
@@ -217,6 +228,8 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
                     plan.targetHost = dstHost;
                     plan.dcPath = path;
                     plan.dcRate = bw;
+                    plan.sourceReady = readyTime;
+                    plan.queueReady = queueReady;
                     return plan;
                 }
             }
@@ -229,6 +242,8 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
         plan.finishTime = start + duration;
         plan.sourceHost = srcHost;
         plan.targetHost = dstHost;
+        plan.sourceReady = readyTime;
+        plan.queueReady = start;
         return plan;
     }
 
@@ -301,6 +316,8 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
         double repoQueueTail = this.getHostQueueTail(repoHost);
         double targetQueueTail = this.getHostQueueTail(dstHost);
         double queueTail = Math.max(repoQueueTail, targetQueueTail);
+        plan.sourceReady = 0.0d;
+        plan.queueReady = queueTail;
         if (vnf.getImageSize() <= 0L) {
             plan.startTime = queueTail;
             plan.finishTime = queueTail;
@@ -570,6 +587,9 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
                 }
                 this.recordImageDownload(plan.fromRepo, plan.startTime, plan.finishTime);
                 this.commitHostQueues(vnf, plan);
+                if (NFVUtil.nheft_slack_log > 0 && this.getClass() == DHEFT_VNFAlgorithm.class) {
+                    this.slackLogDownload(vnf, retCPU, plan, ret_starttime, ret_finishtime);
+                }
             }
         } else {
             vnf.setDlStartTime(0.0d);
@@ -606,6 +626,45 @@ public class DHEFT_VNFAlgorithm extends BaseVNFSchedulingAlgorithm {
         for (BandwidthTimeSlot slot : this.dcSlots.values()) {
             slot.validateOccupancy();
         }
+        if (NFVUtil.nheft_slack_log > 0 && this.getClass() == DHEFT_VNFAlgorithm.class) {
+            System.out.println("[DHEFT-SLACK] downloads=" + this.slackLogDownloads
+                    + " withSlack=" + this.slackLogWithSlack
+                    + " waitedQueue=" + this.slackLogWaitedQueue
+                    + " waitedWindow=" + this.slackLogWaitedWindow);
+        }
+    }
+
+    /**
+     * Slack study, output only: one committed fixed-rate network download. Its waits: from when the source holds
+     * the image to when both host queues are free (queue), and from then to the start (DC link window).
+     */
+    private void slackLogDownload(VNF vnf, VCPU cpu, DownloadPlan plan, double taskStart, double taskFinish) {
+        this.slackLogDownloads++;
+        double tol = NheftSlackLog.TIME_TOL;
+        if (taskStart - plan.finishTime > tol) {
+            this.slackLogWithSlack++;
+        }
+        if (plan.queueReady - plan.sourceReady > tol) {
+            this.slackLogWaitedQueue++;
+        }
+        if (plan.startTime - plan.queueReady > tol) {
+            this.slackLogWaitedWindow++;
+        }
+        boolean interDC = plan.sourceHost.getDcID().longValue() != plan.targetHost.getDcID().longValue();
+        System.out.println("[DHEFT-XFER] seq=" + this.slackLogDownloads
+                + " task=" + vnf.getIDVector().get(1)
+                + " cpu=" + cpu.getPrefix()
+                + " source=" + (plan.fromRepo ? "registry" : String.valueOf(plan.sourceVM.getVMID()))
+                + " srcHost=" + plan.sourceHost.getPrefix()
+                + " dstHost=" + plan.targetHost.getPrefix()
+                + " interDC=" + (interDC ? 1 : 0)
+                + " size=" + vnf.getImageSize()
+                + " sourceReady=" + plan.sourceReady
+                + " queueReady=" + plan.queueReady
+                + " start=" + plan.startTime
+                + " F=" + plan.finishTime
+                + " S=" + taskStart
+                + " finish=" + taskFinish);
     }
 
     public void mainProcess() {
