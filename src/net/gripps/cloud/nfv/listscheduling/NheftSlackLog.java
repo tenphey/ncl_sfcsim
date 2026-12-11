@@ -7,8 +7,8 @@ import java.util.Map;
 import java.util.TreeSet;
 
 /**
- * Transfer-level records of NHEFT's image downloads for the slack study (experiments 31s-34s; prepared by Candy,
- * 2026-12-09). Record design: external/paper/AINA2027v2/seminar_reocrd/1209/20261209_缺失数据记录_ZH_Candy.md.
+ * Transfer-level records of NHEFT's image downloads for the slack study (experiments 31s-34s,
+ * 2026-12-09). Record design: the seminar notes of 2026-12-09 (external/paper/AINA2027v2/seminar_reocrd/1209/).
  *
  * <p>Output only. NHEFT calls it after each decision with copies of its state (promises) and with timelines it has
  * already computed; nothing here is read back by the scheduler. Active only when NFVUtil.nheft_slack_log &gt; 0.

@@ -111,7 +111,7 @@ public class NHEFT_VNFAlgorithm extends DHEFT_VNFAlgorithm {
         return Math.max(0.0d, plan.finishTime - plan.startTime);
     }
 
-    // ===== Fair-sharing image transfers (fair-sharing-notes/FAIR_SHARING_DESIGN_ZH_Candy.md) ===============
+    // ===== Fair-sharing image transfers (design notes in fair-sharing-notes/) ===============
     //
     // A committed task's start and finish never change. Every image download must be complete by its promise
     // (the start of the task that first needs it, or earlier when a copy depends on it). Active downloads share

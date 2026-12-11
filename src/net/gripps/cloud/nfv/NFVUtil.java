@@ -86,7 +86,7 @@ public class NFVUtil extends CloudUtil {
     public static int debug_nheft = 0;
 
     /**
-     * Transfer-level records of NHEFT and DHEFT for the slack study (experiments 31s-34s; prepared by Candy,
+     * Transfer-level records of NHEFT and DHEFT for the slack study (experiments 31s-34s,
      * 2026-12-09). Output only: no scheduling decision reads it.
      * 0: off (default; main runs and the timing runs); 1: per-transfer events and a per-workflow summary;
      * 2: as 1, plus what an offline replay of NHEFT's download timeline needs (witness workflows).

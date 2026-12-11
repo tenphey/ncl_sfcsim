@@ -460,14 +460,8 @@ public class NFVSchedulingTest {
 
     private static double[] calculateCommunicationRatios(SFC sfc, NFVEnvironment env) {
         long totalWorkload = 0;
-        long totalDataSize = 0;
-        long totalEdgeNum = 0;
         for (VNF vnf : sfc.getVnfMap().values()) {
             totalWorkload += vnf.getWorkLoad();
-            totalEdgeNum += vnf.getDsucList().size();
-            for (DataDependence edge : vnf.getDsucList()) {
-                totalDataSize += edge.getMaxDataSize();
-            }
         }
         long totalSpeed = 0;
         for (VCPU vcpu : env.getGlobal_vcpuMap().values()) {
@@ -475,7 +469,9 @@ public class NFVSchedulingTest {
         }
         double aveSpeed = NFVUtil.getRoundedValue((double) totalSpeed / env.getGlobal_vcpuMap().size());
         double aveWorkload = NFVUtil.getRoundedValue((double) totalWorkload / sfc.getVnfMap().size());
-        double aveDataSize = NFVUtil.getRoundedValue((double) totalDataSize / totalEdgeNum);
+        // 5x series (2026-12-11): the mean data size counts only the edges that carry data, as in the
+        // (image size)/(data size) ratio; the edges of the virtual start and end tasks carry none.
+        double aveDataSize = calculateMeanSizes(sfc)[0];
         // CCR uses the harmonic mean of host-to-host path bottleneck rates, i.e. the rate rule of the
         // data transfers themselves, so that data (CCR) and images (IDR) are rated the same way.
         double bwData = calcHostToHostEffectiveBandwidth(env);

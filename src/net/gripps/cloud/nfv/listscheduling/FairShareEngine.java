@@ -6,7 +6,7 @@ import java.util.Comparator;
 import java.util.List;
 
 /**
- * Timeline of NHEFT's image downloads (design: fair-sharing-notes/FAIR_SHARING_DESIGN_ZH_Candy.md).
+ * Timeline of NHEFT's image downloads (design notes in fair-sharing-notes/).
  *
  * <p>Every download has a fixed start time and a promise:
  * <ul>
