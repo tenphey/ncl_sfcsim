@@ -429,8 +429,33 @@ public class NFVSchedulingTest {
                 NFVEnvironment env = new NFVEnvironment();
                 double[] ratios = calculateCommunicationRatios(sfc, env);
                 System.out.println("[SEED-INPUT] " + seed + " " + ratios[0] + " " + ratios[1] + " " + ratios[2]);
+                // 5x series (2026-12-11): mean sizes for the (image size)/(data size) buckets, on a line of its own so
+                // that readers of the [SEED-INPUT] line are unchanged.
+                double[] sizes = calculateMeanSizes(sfc);
+                System.out.println("[SEED-SIZES] " + seed + " " + sizes[0] + " " + sizes[1]);
             }
         }
+    }
+
+    /**
+     * Mean data size per edge and mean image size, for the (image size)/(data size) buckets (5x series, 2026-12-11).
+     * Only edges that carry data count: the edges of the virtual start and end tasks carry none. The image mean is
+     * over the tasks that need an image (calcAverageImageSize, as for IDR).
+     */
+    private static double[] calculateMeanSizes(SFC sfc) {
+        long totalDataSize = 0L;
+        long dataEdgeNum = 0L;
+        for (VNF vnf : sfc.getVnfMap().values()) {
+            for (DataDependence edge : vnf.getDsucList()) {
+                long dataSize = edge.getMaxDataSize();
+                if (dataSize > 0L) {
+                    totalDataSize += dataSize;
+                    dataEdgeNum++;
+                }
+            }
+        }
+        double aveDataSize = dataEdgeNum > 0L ? NFVUtil.getRoundedValue((double) totalDataSize / dataEdgeNum) : 0.0d;
+        return new double[] {aveDataSize, calcAverageImageSize(sfc)};
     }
 
     private static double[] calculateCommunicationRatios(SFC sfc, NFVEnvironment env) {
@@ -445,18 +470,17 @@ public class NFVSchedulingTest {
             }
         }
         long totalSpeed = 0;
-        long totalBW = 0;
-        for (ComputeHost host : env.getGlobal_hostMap().values()) {
-            totalBW += host.getBw();
-        }
         for (VCPU vcpu : env.getGlobal_vcpuMap().values()) {
             totalSpeed += vcpu.getMips();
         }
-        double aveBw = NFVUtil.getRoundedValue((double) totalBW / env.getGlobal_hostMap().size());
         double aveSpeed = NFVUtil.getRoundedValue((double) totalSpeed / env.getGlobal_vcpuMap().size());
         double aveWorkload = NFVUtil.getRoundedValue((double) totalWorkload / sfc.getVnfMap().size());
         double aveDataSize = NFVUtil.getRoundedValue((double) totalDataSize / totalEdgeNum);
-        double aveComTime = NFVUtil.getRoundedValue(aveDataSize / aveBw);
+        // CCR uses the harmonic mean of host-to-host path bottleneck rates, i.e. the rate rule of the
+        // data transfers themselves, so that data (CCR) and images (IDR) are rated the same way.
+        double bwData = calcHostToHostEffectiveBandwidth(env);
+        double aveComTime = bwData > 0.0d
+                ? NFVUtil.getRoundedValue(aveDataSize / bwData) : NFVUtil.MAXValue;
         double aveProcTime = NFVUtil.getRoundedValue(aveWorkload / aveSpeed);
         double ccr = NFVUtil.getRoundedValue(aveComTime / aveProcTime);
 
@@ -995,6 +1019,65 @@ public class NFVSchedulingTest {
             return 0.0d;
         }
         return NFVUtil.getRoundedValue((double) validHostCount / reciprocalSum);
+    }
+
+    /**
+     * Effective host->host bandwidth for inter-task data, rated the same way as images:
+     * 1) For each pair of distinct hosts, use the bottleneck BW of the path between them, by the rule of
+     *    BaseVNFSchedulingAlgorithm.calcComTime (same DC: the slower NIC; different DCs: also both DC links).
+     * 2) Aggregate per-pair BW by harmonic mean (time-domain consistent, as for images).
+     * The rate is symmetric, so each unordered pair is counted once.
+     */
+    private static double calcHostToHostEffectiveBandwidth(NFVEnvironment env) {
+        if (env == null || env.getGlobal_hostMap() == null || env.getGlobal_hostMap().size() < 2) {
+            return 0.0d;
+        }
+        ComputeHost[] hosts = env.getGlobal_hostMap().values().toArray(new ComputeHost[0]);
+
+        double reciprocalSum = 0.0d;
+        long validPairCount = 0L;
+
+        for (int i = 0; i < hosts.length; i++) {
+            ComputeHost fromHost = hosts[i];
+            if (fromHost == null) {
+                continue;
+            }
+            for (int j = i + 1; j < hosts.length; j++) {
+                ComputeHost toHost = hosts[j];
+                if (toHost == null) {
+                    continue;
+                }
+
+                long hostPathBW = Math.min(fromHost.getBw(), toHost.getBw());
+                if (hostPathBW <= 0L) {
+                    continue;
+                }
+
+                long fromDcID = fromHost.getDcID();
+                long toDcID = toHost.getDcID();
+                long realBW = hostPathBW;
+                if (fromDcID != toDcID) {
+                    Cloud fromCloud = env.getDcMap().get(fromDcID);
+                    Cloud toCloud = env.getDcMap().get(toDcID);
+                    long fromDcBW = (fromCloud == null) ? NFVUtil.MAXValue : fromCloud.getBw();
+                    long toDcBW = (toCloud == null) ? NFVUtil.MAXValue : toCloud.getBw();
+                    long dcPathBW = Math.min(fromDcBW, toDcBW);
+                    realBW = Math.min(hostPathBW, dcPathBW);
+                }
+
+                if (realBW <= 0L) {
+                    continue;
+                }
+
+                reciprocalSum += 1.0d / (double) realBW;
+                validPairCount++;
+            }
+        }
+
+        if (validPairCount == 0L || reciprocalSum <= 0.0d) {
+            return 0.0d;
+        }
+        return NFVUtil.getRoundedValue((double) validPairCount / reciprocalSum);
     }
 
     private static class NHEFTModeConfig {
